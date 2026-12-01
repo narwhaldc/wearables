@@ -102,12 +102,21 @@ def _save_json(path, data):
     os.replace(tmp, path)
 
 
+# Grace subtracted from every interval check. Cron fires on a fixed grid (every 10 min) but each
+# run's start drifts by seconds (earlier vendors take different times), so "exactly 60 min since
+# last start" is routinely 59:5x at the next tick -> skipped -> effective cadence interval+10min.
+# 90s is well under half a cron tick, so it can never cause a double run.
+DUE_SLACK_S = 90
+
+
+def _elapsed_due(last_run, interval_min):
+    """True if a feed last started at `last_run` is due again (None = never run)."""
+    return last_run is None or (time.time() - last_run) >= interval_min * 60 - DUE_SLACK_S
+
+
 def _due(vendor, config, state):
     interval_min = (config.get(vendor) or {}).get("interval_minutes", DEFAULT_INTERVAL_MINUTES)
-    last_run = state.get(vendor)
-    if last_run is None:
-        return True
-    return (time.time() - last_run) >= interval_min * 60
+    return _elapsed_due(state.get(vendor), interval_min)
 
 # (vendor key, TA repo dir name, module file name without .py)
 VENDORS = [
@@ -232,8 +241,7 @@ def _run_instances(vendor, repo_dir, module_name, config, state, args, wanted_in
         if args.backfill and not explicit:
             continue                      # never backfill a person as a side effect of --only vendor
         interval = inst.get("interval_minutes", (config.get(vendor) or {}).get("interval_minutes", DEFAULT_INTERVAL_MINUTES))
-        if not args.force and not explicit and not args.backfill and state.get(key) is not None \
-                and (time.time() - state[key]) < interval * 60:
+        if not args.force and not explicit and not args.backfill and not _elapsed_due(state.get(key), interval):
             print(f"[{key}] not due yet (interval={interval}m, last run {round((time.time() - state[key]) / 60, 1)}m ago)")
             results[key] = {"skipped": "not_due"}
             continue
@@ -260,7 +268,7 @@ def _run_instances(vendor, repo_dir, module_name, config, state, args, wanted_in
             results[key] = {"ok": True}
             print(f"[{key}] ok in {round(time.time() - vt0, 1)}s")
             if not args.dry_run:
-                state[key] = time.time()
+                state[key] = vt0          # run START, not end (see DUE_SLACK_S note)
                 _save_json(STATE_FILE, state)
         except Exception as e:
             print(f"[{key}] FAILED after {round(time.time() - vt0, 1)}s: {type(e).__name__}: {e}", file=sys.stderr)
@@ -340,7 +348,7 @@ def main():
                 if not args.dry_run:
                     # Only a REAL run counts toward the interval — dry-run testing must
                     # never make the live schedule think a vendor ran when it didn't.
-                    state[vendor] = time.time()
+                    state[vendor] = vt0   # run START, not end (see DUE_SLACK_S note)
                     _save_json(STATE_FILE, state)
             except Exception as e:
                 print(f"[{vendor}] FAILED after {round(time.time() - vt0, 1)}s: {type(e).__name__}: {e}", file=sys.stderr)
